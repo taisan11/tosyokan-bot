@@ -19,7 +19,7 @@ export interface LibraryRegistration {
   label: string;
   addedBy: string;
   createdAt: string;
-  seenIsbns?: string[];
+  seenArrivalIds?: string[];
 }
 
 export interface Subscription {
@@ -37,7 +37,8 @@ export interface SearchResult {
 }
 
 export interface NewArrival {
-  isbn: string;
+  id: string;
+  isbn?: string;
   title: string;
   url: string;
 }
@@ -60,6 +61,7 @@ const LIBRARY_SUBSCRIBERS_PREFIX = "subscription-index:library:";
 const PENDING_PROVIDER_PREFIX = "pending-provider:";
 const PROVIDER_FEEDBACK_PREFIX = "provider-feedback:";
 const MAX_RESULTS = 10;
+const MAX_TRACKED_ARRIVALS = 100;
 
 /** Normalize an OPAC URL and reject non-web URLs before persisting it. */
 export function normalizeLibraryUrl(input: string): string {
@@ -148,7 +150,7 @@ function makeId(url: string): string {
 
 function displayHost(url: string): string { return new URL(url).hostname; }
 
-export function buildSearchUrl(library: LibraryRegistration, query: string): string {
+function buildOpacSearchUrl(library: LibraryRegistration, query: string): string {
   const url = new URL(library.url);
   const marker = url.pathname.toLowerCase().indexOf("/opac/");
   const opacRoot = marker >= 0 ? url.pathname.slice(0, marker + "/opac/".length) : "/opac/";
@@ -187,13 +189,43 @@ export function parseSearchResults(html: string, baseUrl: string): SearchResult[
   return results;
 }
 
+interface LibrarySystemProvider {
+  buildSearchUrl(library: LibraryRegistration, query: string): string;
+  parseSearchResults(html: string, baseUrl: string): SearchResult[];
+  buildNewArrivalsUrl(library: LibraryRegistration): string;
+  parseNewArrivals(html: string, baseUrl: string): NewArrival[];
+}
+
+const librarySystemProviders: Record<Exclude<LibraryProvider, "unknown">, LibrarySystemProvider> = {
+  opac: {
+    buildSearchUrl: buildOpacSearchUrl,
+    parseSearchResults,
+    buildNewArrivalsUrl: (library) => {
+      const base = new URL(library.url);
+      const marker = base.pathname.toLowerCase().indexOf("/opac/");
+      const opacRoot = marker >= 0 ? base.pathname.slice(0, marker + "/opac/".length) : "/opac/";
+      return new URL(`${opacRoot}Newly_arrived`, base).toString();
+    },
+    parseNewArrivals,
+  },
+};
+
+function providerFor(library: LibraryRegistration): LibrarySystemProvider {
+  return librarySystemProviders[library.provider as keyof typeof librarySystemProviders] ?? librarySystemProviders.opac;
+}
+
+export function buildSearchUrl(library: LibraryRegistration, query: string): string {
+  return providerFor(library).buildSearchUrl(library, query);
+}
+
 /** Search one registered OPAC, returning an empty result when it blocks bots. */
 export async function searchLibrary(library: LibraryRegistration, query: string): Promise<SearchResult[]> {
-  const target = buildSearchUrl(library, query);
+  const provider = providerFor(library);
+  const target = provider.buildSearchUrl(library, query);
   try {
     const response = await fetch(target, { signal: AbortSignal.timeout(6000), headers: { accept: "text/html", "user-agent": "tosyokan-bot/0.1" } });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return parseSearchResults(await response.text(), target);
+    return provider.parseSearchResults(await response.text(), target);
   } catch { return []; }
 }
 
@@ -207,40 +239,46 @@ function normalizeIsbn(value: string): string | undefined {
   return undefined;
 }
 
-/** Extract the latest books from an OPAC's newly-arrived HTML page. */
+/** Extract OPAC new-arrival cards, including records that have no ISBN field. */
 export function parseNewArrivals(html: string, baseUrl: string): NewArrival[] {
   const results: NewArrival[] = [];
   const seen = new Set<string>();
   const $ = load(html);
-  const containers = $("li, article, tr, .book, .book-list-item, .item, .material, .newly-arrived, [class*='book'], [class*='item'], [class*='material'], [class*='new']");
+  const containers = $("li.book, article.book, .book-list-item, .search-result-item, .result-item");
   containers.each((_index, element) => {
     const container = $(element);
-    const text = container.text().replace(/\s+/g, " ").trim();
-    const isbn = text.match(/(?:97[89](?:[\s-]?\d){10}|\d(?:[\s-]?\d){8}[\s-]?[\dXx])/g)?.map(normalizeIsbn).find(Boolean);
-    if (!isbn || seen.has(isbn)) return;
-    const link = container.find("a[href]").first();
+    const isbnValue = container.find(".item-id-isbn-1").first().text().trim()
+      || container.find("[data-isbn]").first().attr("data-isbn")
+      || "";
+    const isbn = normalizeIsbn(isbnValue);
+    const titleElement = container.find("h3.item-id-titles, h3.item-id-title-vol-series, .item-id-titles, .item-id-title-vol-series").first();
+    const link = titleElement.find("a[href]").first().length
+      ? titleElement.find("a[href]").first()
+      : container.find("a[href*='/hlist'], a[href*='/detail'], a[href*='/show']").first();
     const href = link.attr("href");
     if (!href) return;
     let url: string;
     try { url = new URL(href, baseUrl).toString(); } catch { return; }
-    const title = container.find(".title, .book-title, .item-title, h2, h3, h4").first().text().replace(/\s+/g, " ").trim() || link.text().replace(/\s+/g, " ").trim();
+    const title = titleElement.text().replace(/\s+/g, " ").trim() || link.text().replace(/\s+/g, " ").trim();
     if (!title) return;
-    seen.add(isbn);
-    results.push({ isbn, title, url });
-    if (results.length >= MAX_RESULTS) return false;
+    const registrationNo = container.find(".item-id-registration-no").first().text().replace(/\s+/g, " ").trim();
+    const recordNo = new URL(url).searchParams.get("rgtn")?.trim();
+    const id = registrationNo || recordNo ? `rgtn:${registrationNo || recordNo}` : isbn ? `isbn:${isbn}` : `url:${url}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+    results.push({ id, ...(isbn ? { isbn } : {}), title, url });
+    if (results.length >= MAX_TRACKED_ARRIVALS) return false;
   });
   return results;
 }
 
 async function fetchNewArrivals(library: LibraryRegistration): Promise<NewArrival[]> {
-  const base = new URL(library.url);
-  const marker = base.pathname.toLowerCase().indexOf("/opac/");
-  const opacRoot = marker >= 0 ? base.pathname.slice(0, marker + "/opac/".length) : "/opac/";
-  const target = new URL(`${opacRoot}Newly_arrived`, base).toString();
+  const provider = providerFor(library);
+  const target = provider.buildNewArrivalsUrl(library);
   try {
     const response = await fetch(target, { signal: AbortSignal.timeout(6000), headers: { accept: "text/html", "user-agent": "tosyokan-bot/0.1" } });
     if (!response.ok) return [];
-    return parseNewArrivals(await response.text(), target);
+    return provider.parseNewArrivals(await response.text(), target);
   } catch { return []; }
 }
 
@@ -272,11 +310,11 @@ async function processSubscriptions(env: Env["Bindings"], rest: any): Promise<vo
       const updates = await fetchNewArrivals(firstEntry.library);
       if (!updates.length) continue;
       for (const entry of entries) {
-        const previous = new Set(entry.library.seenIsbns ?? []);
-        const fresh = updates.filter((item) => !previous.has(item.isbn));
-        entry.library.seenIsbns = updates.map((item) => item.isbn).slice(0, 100);
+        const previous = new Set(entry.library.seenArrivalIds ?? []);
+        const fresh = updates.filter((item) => !previous.has(item.id));
+        entry.library.seenArrivalIds = updates.map((item) => item.id).slice(0, MAX_TRACKED_ARRIVALS);
         if (previous.size > 0 && fresh.length > 0) {
-          const content = [`📚 **${entry.library.label}** に新着資料があります。`, ...fresh.slice(0, 5).map((item) => `・[${item.title}](${item.url})（ISBN: \`${item.isbn}\`）`)].join("\n");
+          const content = [`📚 **${entry.library.label}** に新着資料があります。`, ...fresh.slice(0, 5).map((item) => `・[${item.title}](${item.url})${item.isbn ? `（ISBN: \`${item.isbn}\`）` : ""}`)].join("\n");
           try { await postChannelMessage(rest, entry.subscription.channelId, { content }); } catch { /* channel may have been deleted */ }
         }
         await writeLibrary(env.kv, `guild:${entry.guildId}`, entry.library);

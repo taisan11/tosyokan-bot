@@ -12,15 +12,15 @@
     "typegen": "wrangler types"
   },
   "devDependencies": {
-    "@types/bun": "latest",
-    "discord-api-types": "^0.38.55",
-    "wrangler": "^4.132.0"
+    "@types/bun": "^1.4.2",
+    "discord-api-types": "^0.38.56",
+    "wrangler": "^4.147.0"
   },
   "peerDependencies": {
-    "typescript": "^7"
+    "typescript": "^7.0.2"
   },
   "dependencies": {
     "cheerio": "^1.2.0",
-    "discord-hono": "^0.22.1"
+    "discord-hono": "^0.22.2"
   }
 }

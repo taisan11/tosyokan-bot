@@ -21,7 +21,7 @@ bun run deploy       # Workersへデプロイ
 - `/unsubscribe` — 現在購読中のチャンネルから、このサーバーの更新通知を解除します。別チャンネルから実行した場合は、現在の購読チャンネルを案内します。
 - `/search query:<検索語> [limit:<件数>]` — 登録OPACの `Free_word_search/search?q=...` を取得し、Cheerioで結果リンク・タイトルを抽出します。
 
-登録データは `library:guild:<guild_id>` または `library:dm:<channel_id>` に1件ずつ、購読データは `subscription:guild:<guild_id>` に1件、図書館IDから購読サーバーを逆引きする配列を `subscription-index:library:<library_id>` に保存します。新着ISBNは各図書館レコードの `seenIsbns`、対応情報は `provider-feedback:<scope>:<timestamp>` に保存されます。Cronはこの逆引きインデックスを使い、同じ図書館への新着ページ取得を1時間ごとに1回だけ実行します。
+登録データは `library:guild:<guild_id>` または `library:dm:<channel_id>` に1件ずつ、購読データは `subscription:guild:<guild_id>` に1件、図書館IDから購読サーバーを逆引きする配列を `subscription-index:library:<library_id>` に保存します。新着資料の識別子は各図書館レコードの `seenArrivalIds`、対応情報は `provider-feedback:<scope>:<timestamp>` に保存されます。Cronはこの逆引きインデックスを使い、同じ図書館への新着ページ取得を1時間ごとに1回だけ実行します。
 
 ## 開発
 
