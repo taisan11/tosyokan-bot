@@ -23,9 +23,12 @@ bun run deploy       # Workersへデプロイ
 
 登録データは `library:guild:<guild_id>` または `library:dm:<channel_id>` に1件ずつ、購読データは `subscription:guild:<guild_id>` に1件、図書館IDから購読サーバーを逆引きする配列を `subscription-index:library:<library_id>` に保存します。新着資料の識別子は各図書館レコードの `seenArrivalIds`、対応情報は `provider-feedback:<scope>:<timestamp>` に保存されます。Cronはこの逆引きインデックスを使い、同じ図書館への新着ページ取得を1時間ごとに1回だけ実行します。
 
+逆引きインデックスの更新時には、サイズ上限に収まる場合に購読サーバーの配列をKVメタデータにも保存します。Cronは一覧取得でメタデータを読み、上限を超える場合や既存データにメタデータがない場合だけ個別に値を取得します。新着資料の識別子が前回と同じ場合は図書館レコードを書き込みません。既存データの移行は不要です。
+
 ## 開発
 
 ```bash
 bun run typecheck
+bun test
 bun run register
 ```
