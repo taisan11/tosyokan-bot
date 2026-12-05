@@ -13,6 +13,7 @@ const library: LibraryRegistration = {
   seenArrivalIds: ["rgtn:42"],
 };
 const indexKey = `subscription-index:library:${library.id}`;
+const masterIndexKey = "subscription-index:libraries";
 const guildId = "123456789012345678";
 const scope = `guild:${guildId}`;
 const libraryKey = `library:${scope}`;
@@ -44,6 +45,10 @@ function fixture(index?: { guildIds: string[]; metadata?: { guildIds: string[] }
       if (options?.metadata) metadata.set(key, options.metadata);
       else metadata.delete(key);
     },
+    async delete(key: string) {
+      values.delete(key);
+      metadata.delete(key);
+    },
     async list({ prefix }: { prefix: string }) {
       lists.push(prefix);
       return {
@@ -56,8 +61,8 @@ function fixture(index?: { guildIds: string[]; metadata?: { guildIds: string[] }
   return { reads, writes, lists, values, cachedValues, metadata, env };
 }
 
-async function subscribe(env: ReturnType<typeof fixture>["env"]) {
-  const body = JSON.stringify({ type: 2, data: { name: "subscribe" }, guild_id: guildId, channel_id: subscription.channelId });
+async function command(env: ReturnType<typeof fixture>["env"], name: "subscribe" | "unsubscribe", content: string) {
+  const body = JSON.stringify({ type: 2, data: { name }, guild_id: guildId, channel_id: subscription.channelId });
   const timestamp = "1";
   const signature = sign(null, Buffer.from(timestamp + body), privateKey).toString("hex");
   const response = await app.fetch(new Request("https://worker.example", {
@@ -65,11 +70,15 @@ async function subscribe(env: ReturnType<typeof fixture>["env"]) {
     headers: { "x-signature-ed25519": signature, "x-signature-timestamp": timestamp },
     body,
   }), env);
-  expect(await response.json()).toMatchObject({ data: { content: "🔔 **Example** の更新をこのチャンネルで受け取ります。" } });
+  expect(await response.json()).toMatchObject({ data: { content } });
 }
 
-function cron(env: ReturnType<typeof fixture>["env"]) {
-  return app.scheduled({ cron: "0 * * * *", type: "scheduled", scheduledTime: 0 }, env);
+function subscribe(env: ReturnType<typeof fixture>["env"]) {
+  return command(env, "subscribe", "🔔 **Example** の更新をこのチャンネルで受け取ります。");
+}
+
+function cron(env: ReturnType<typeof fixture>["env"], utcHour = 1) {
+  return app.scheduled({ cron: "0 * * * *", type: "scheduled", scheduledTime: Date.UTC(2026, 0, 2, utcHour) }, env);
 }
 
 function arrivalHtml(id: string) {
@@ -82,29 +91,55 @@ let fetchMock: ReturnType<typeof mockFetch>;
 beforeEach(() => { fetchMock = mockFetch(); });
 afterEach(() => fetchMock.mockRestore());
 
-test("cron uses listed subscriber metadata and skips unchanged arrival writes", async () => {
+test("steady-state cron uses the master index without listing or writing unchanged arrivals", async () => {
   fetchMock.mockImplementation(async () => new Response(arrivalHtml("42")));
-  const { env, reads, writes, lists } = fixture({ guildIds: [guildId], metadata: { guildIds: [guildId] } });
+  const { env, reads, writes, lists, values } = fixture({ guildIds: [guildId], metadata: { guildIds: [guildId] } });
+  values.set(masterIndexKey, JSON.stringify({ [library.id]: [guildId] }));
   await cron(env);
-  expect(lists).toEqual(["subscription-index:library:"]);
-  expect(reads).toEqual([subscriptionKey, libraryKey]);
+  expect(lists).toEqual([]);
+  expect(reads).toEqual([masterIndexKey, subscriptionKey, libraryKey]);
   expect(writes).toEqual([]);
   expect(fetchMock).toHaveBeenCalledTimes(1);
+  reads.length = 0;
+  await cron(env, 0);
+  expect(lists).toEqual(["subscription-index:library:"]);
+  expect(reads).toEqual([subscriptionKey, libraryKey]);
+  expect(writes).toEqual([masterIndexKey]);
 });
 
-test("cron reads legacy indexes, checks subscriptions and saves changed arrivals", async () => {
+test("midnight cron restores a lost entry from the legacy index and notifies about changed arrivals", async () => {
   fetchMock.mockImplementation(async (url) => new Response(
     String(url).startsWith("https://discord.com/") ? null : arrivalHtml("43"),
   ));
-  const { env, reads, writes, values } = fixture({ guildIds: [guildId, "stale"] });
+  const { env, reads, writes, lists, values } = fixture({ guildIds: [guildId, "stale"] });
+  values.set(masterIndexKey, "{}");
   await cron(env);
+  expect(lists).toEqual([]);
+  expect(reads).toEqual([masterIndexKey]);
+  expect(fetchMock).not.toHaveBeenCalled();
+  reads.length = 0;
+  await cron(env, 0);
+  expect(lists).toEqual(["subscription-index:library:"]);
   expect(reads).toEqual([indexKey, subscriptionKey, libraryKey, "subscription:guild:stale"]);
-  expect(writes).toEqual([libraryKey]);
+  expect(writes).toEqual([masterIndexKey, libraryKey]);
+  expect(JSON.parse(values.get(masterIndexKey) ?? "null")).toEqual({ [library.id]: [guildId, "stale"] });
   expect(JSON.parse(values.get(libraryKey) ?? "null").seenArrivalIds).toEqual(["rgtn:43"]);
   expect(fetchMock).toHaveBeenCalledTimes(2);
   const [url, init] = fetchMock.mock.calls[1] ?? [];
   expect(String(url)).toEndWith("/channels/channel/messages");
   expect(init?.body).toContain("Book 43");
+});
+
+test("a missing master index rebuilds once and stores an empty object when there are no subscriptions", async () => {
+  const { env, reads, writes, lists, values } = fixture();
+  await cron(env);
+  expect(lists).toEqual(["subscription-index:library:"]);
+  expect(writes).toEqual([masterIndexKey]);
+  expect(values.get(masterIndexKey)).toBe("{}");
+  await cron(env, 2);
+  expect(lists).toHaveLength(1);
+  expect(writes).toEqual([masterIndexKey]);
+  expect(reads).toEqual([masterIndexKey, masterIndexKey]);
 });
 
 test("subscribe writes index metadata and restores a deleted subscription despite a stale read", async () => {
@@ -119,9 +154,22 @@ test("subscribe writes index metadata and restores a deleted subscription despit
   reads.length = 0;
   writes.length = 0;
   await subscribe(env);
-  expect(reads).toEqual([subscriptionKey, libraryKey, indexKey]);
+  expect(reads).toEqual([subscriptionKey, libraryKey, indexKey, masterIndexKey]);
   expect(writes).toEqual([subscriptionKey]);
   expect(values.get(subscriptionKey)).toBe(originalSubscription);
+});
+
+test("subscribe and unsubscribe update an existing master index without dropping unrelated libraries", async () => {
+  const { env, values, writes } = fixture();
+  const otherLibrary = { lib_other: ["other-guild"] };
+  values.set(masterIndexKey, JSON.stringify(otherLibrary));
+  await subscribe(env);
+  expect(writes).toEqual([subscriptionKey, indexKey, masterIndexKey]);
+  expect(JSON.parse(values.get(masterIndexKey) ?? "null")).toEqual({ ...otherLibrary, [library.id]: [guildId] });
+  await command(env, "unsubscribe", "🔕 このサーバーの図書館更新通知を解除しました。");
+  expect(writes).toEqual([subscriptionKey, indexKey, masterIndexKey, masterIndexKey]);
+  expect(values.has(indexKey)).toBe(false);
+  expect(JSON.parse(values.get(masterIndexKey) ?? "null")).toEqual(otherLibrary);
 });
 
 test("subscribe still repairs the index without exceeding the KV metadata limit", async () => {
