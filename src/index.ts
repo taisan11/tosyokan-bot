@@ -58,10 +58,18 @@ type Env = { Bindings: { kv: KVNamespace; DISCORD_TOKEN?: string; DISCORD_APPLIC
 const LIBRARIES_PREFIX = "library:";
 const SUBSCRIPTIONS_PREFIX = "subscription:";
 const LIBRARY_SUBSCRIBERS_PREFIX = "subscription-index:library:";
+const MASTER_INDEX_KEY = "subscription-index:libraries";
 const PENDING_PROVIDER_PREFIX = "pending-provider:";
 const PROVIDER_FEEDBACK_PREFIX = "provider-feedback:";
 const MAX_RESULTS = 10;
 const MAX_TRACKED_ARRIVALS = 100;
+const MAX_KV_METADATA_BYTES = 1024;
+
+interface LibrarySubscribersMetadata {
+  guildIds: string[];
+}
+
+type MasterIndex = Record<string, string[]>;
 
 /** Normalize an OPAC URL and reject non-web URLs before persisting it. */
 export function normalizeLibraryUrl(input: string): string {
@@ -118,20 +126,40 @@ function librarySubscribersKey(libraryId: string): string { return `${LIBRARY_SU
 /** Return guild IDs currently subscribed to a library registration ID. */
 export async function getGuildIdsForLibrary(kv: KVNamespace, libraryId: string): Promise<string[]> {
   const value = await kv.get<string[]>(librarySubscribersKey(libraryId), { type: "json" });
+  return normalizeGuildIds(value);
+}
+
+function normalizeGuildIds(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return Array.from(new Set(value.filter((guildId): guildId is string => typeof guildId === "string" && guildId.length > 0)));
+}
+
+async function writeLibraryIndex(kv: KVNamespace, libraryId: string, guildIds: string[]): Promise<void> {
+  const metadata: LibrarySubscribersMetadata = { guildIds };
+  const fits = new TextEncoder().encode(JSON.stringify(metadata)).byteLength <= MAX_KV_METADATA_BYTES;
+  await kv.put(librarySubscribersKey(libraryId), JSON.stringify(guildIds), fits ? { metadata } : undefined);
 }
 
 async function addGuildToLibraryIndex(kv: KVNamespace, libraryId: string, guildId: string): Promise<void> {
   const guildIds = await getGuildIdsForLibrary(kv, libraryId);
   if (guildIds.includes(guildId)) return;
-  await kv.put(librarySubscribersKey(libraryId), JSON.stringify([...guildIds, guildId]));
+  await writeLibraryIndex(kv, libraryId, [...guildIds, guildId]);
 }
 
 async function removeGuildFromLibraryIndex(kv: KVNamespace, libraryId: string, guildId: string): Promise<void> {
   const guildIds = (await getGuildIdsForLibrary(kv, libraryId)).filter((id) => id !== guildId);
   if (guildIds.length === 0) await kv.delete(librarySubscribersKey(libraryId));
-  else await kv.put(librarySubscribersKey(libraryId), JSON.stringify(guildIds));
+  else await writeLibraryIndex(kv, libraryId, guildIds);
+}
+
+function readMasterIndex(kv: KVNamespace): Promise<MasterIndex | null> {
+  return kv.get<MasterIndex>(MASTER_INDEX_KEY, { type: "json" }).catch(() => null);
+}
+
+async function writeMasterIndex(kv: KVNamespace, index: Map<string, string[]>): Promise<void> {
+  try {
+    await kv.put(MASTER_INDEX_KEY, JSON.stringify(Object.fromEntries(index)));
+  } catch { /* The per-library index remains authoritative. */ }
 }
 
 async function readLibrary(kv: KVNamespace, scope: string): Promise<LibraryRegistration | null> {
@@ -282,46 +310,58 @@ async function fetchNewArrivals(library: LibraryRegistration): Promise<NewArriva
   } catch { return []; }
 }
 
-async function processSubscriptions(env: Env["Bindings"], rest: any): Promise<void> {
+async function rebuildMasterIndex(kv: KVNamespace): Promise<MasterIndex> {
+  const index = new Map<string, string[]>();
   let cursor: string | undefined;
   do {
-    // Poll once per library ID. Several guilds may subscribe to the same
-    // registration, so iterating subscriptions directly would duplicate the
-    // remote request for every guild.
-    const listed = await env.kv.list({ prefix: LIBRARY_SUBSCRIBERS_PREFIX, ...(cursor ? { cursor } : {}) });
+    const listed = await kv.list<LibrarySubscribersMetadata>({ prefix: LIBRARY_SUBSCRIBERS_PREFIX, ...(cursor ? { cursor } : {}) });
     for (const key of listed.keys) {
       const libraryId = key.name.slice(LIBRARY_SUBSCRIBERS_PREFIX.length);
       if (!libraryId) continue;
-      const guildIds = await getGuildIdsForLibrary(env.kv, libraryId);
-      const entries: Array<{ guildId: string; subscription: Subscription; library: LibraryRegistration }> = [];
-      for (const guildId of guildIds) {
-        const scope = `guild:${guildId}`;
-        const subscription = await env.kv.get<Subscription>(subscriptionKey(scope), { type: "json" });
-        if (!subscription || subscription.libraryId !== libraryId) continue;
-        const library = await readLibrary(env.kv, scope);
-        if (library?.id !== libraryId) continue;
-        entries.push({ guildId, subscription, library });
-      }
-      if (!entries.length) continue;
-
-      // All entries in this index point to the same normalized library ID.
-      const firstEntry = entries[0];
-      if (!firstEntry) continue;
-      const updates = await fetchNewArrivals(firstEntry.library);
-      if (!updates.length) continue;
-      for (const entry of entries) {
-        const previous = new Set(entry.library.seenArrivalIds ?? []);
-        const fresh = updates.filter((item) => !previous.has(item.id));
-        entry.library.seenArrivalIds = updates.map((item) => item.id).slice(0, MAX_TRACKED_ARRIVALS);
-        if (previous.size > 0 && fresh.length > 0) {
-          const content = [`📚 **${entry.library.label}** に新着資料があります。`, ...fresh.slice(0, 5).map((item) => `・[${item.title}](${item.url})${item.isbn ? `（ISBN: \`${item.isbn}\`）` : ""}`)].join("\n");
-          try { await postChannelMessage(rest, entry.subscription.channelId, { content }); } catch { /* channel may have been deleted */ }
-        }
-        await writeLibrary(env.kv, `guild:${entry.guildId}`, entry.library);
-      }
+      const guildIds = Array.isArray(key.metadata?.guildIds)
+        ? normalizeGuildIds(key.metadata.guildIds)
+        : await getGuildIdsForLibrary(kv, libraryId);
+      if (guildIds.length) index.set(libraryId, guildIds);
     }
     cursor = listed.list_complete ? undefined : listed.cursor;
   } while (cursor);
+  await writeMasterIndex(kv, index);
+  return Object.fromEntries(index);
+}
+
+async function processSubscriptions(env: Env["Bindings"], rest: any, scheduledTime: number): Promise<void> {
+  const cached = new Date(scheduledTime).getUTCHours() === 0 ? null : await readMasterIndex(env.kv);
+  const index = cached ?? await rebuildMasterIndex(env.kv);
+  for (const [libraryId, guildIds] of Object.entries(index)) {
+    const entries: Array<{ guildId: string; subscription: Subscription; library: LibraryRegistration }> = [];
+    for (const guildId of guildIds) {
+      const scope = `guild:${guildId}`;
+      const subscription = await env.kv.get<Subscription>(subscriptionKey(scope), { type: "json" });
+      if (!subscription || subscription.libraryId !== libraryId) continue;
+      const library = await readLibrary(env.kv, scope);
+      if (library?.id !== libraryId) continue;
+      entries.push({ guildId, subscription, library });
+    }
+    if (!entries.length) continue;
+
+    // All entries in this index point to the same normalized library ID.
+    const firstEntry = entries[0];
+    if (!firstEntry) continue;
+    const updates = await fetchNewArrivals(firstEntry.library);
+    if (!updates.length) continue;
+    const arrivalIds = updates.map((item) => item.id).slice(0, MAX_TRACKED_ARRIVALS);
+    for (const entry of entries) {
+      const previousIds = entry.library.seenArrivalIds ?? [];
+      if (previousIds.length === arrivalIds.length && previousIds.every((id, i) => id === arrivalIds[i])) continue;
+      const previous = new Set(previousIds);
+      const fresh = updates.filter((item) => !previous.has(item.id));
+      if (previous.size > 0 && fresh.length > 0) {
+        const content = [`📚 **${entry.library.label}** に新着資料があります。`, ...fresh.slice(0, 5).map((item) => `・[${item.title}](${item.url})${item.isbn ? `（ISBN: \`${item.isbn}\`）` : ""}`)].join("\n");
+        try { await postChannelMessage(rest, entry.subscription.channelId, { content }); } catch { /* channel may have been deleted */ }
+      }
+      await writeLibrary(env.kv, `guild:${entry.guildId}`, { ...entry.library, seenArrivalIds: arrivalIds });
+    }
+  }
 }
 
 const providerInfoModal = makeModal("provider-info", "対応図書館の情報提供", [
@@ -374,6 +414,7 @@ const app = new DiscordHono<Env>()
       for (const libraryId of new Set([library.id, current?.libraryId].filter((id): id is string => Boolean(id)))) {
         await removeGuildFromLibraryIndex(c.env.kv, libraryId, c.interaction.guild_id);
       }
+      await c.env.kv.delete(MASTER_INDEX_KEY);
     }
     return c.res(`🗑️ **${library.label}** を${scope.label}から解除しました。`);
   })
@@ -394,6 +435,7 @@ const app = new DiscordHono<Env>()
     const subscription: Subscription = { scope: scope.key, channelId, libraryId: library.id, createdAt: current?.createdAt ?? new Date().toISOString() };
     await c.env.kv.put(subscriptionKey(scope.key), JSON.stringify(subscription));
     await addGuildToLibraryIndex(c.env.kv, library.id, c.interaction.guild_id);
+    await c.env.kv.delete(MASTER_INDEX_KEY);
     return c.res(`🔔 **${library.label}** の更新をこのチャンネルで受け取ります。`);
   })
   .command("unsubscribe", async (c) => {
@@ -408,6 +450,7 @@ const app = new DiscordHono<Env>()
     }
     await c.env.kv.delete(subscriptionKey(scope.key));
     if (current.libraryId) await removeGuildFromLibraryIndex(c.env.kv, current.libraryId, c.interaction.guild_id);
+    await c.env.kv.delete(MASTER_INDEX_KEY);
     return c.res("🔕 このサーバーの図書館更新通知を解除しました。");
   })
   .command("search", async (c) => {
@@ -443,6 +486,6 @@ const app = new DiscordHono<Env>()
     }
     return c.res(`対応図書館追加の情報を受け付けました。\n${notifyChannel ? "このチャンネルにも受付通知を送りました。" : "チャンネル通知は送信しませんでした。"}`);
   })
-  .cron("0 * * * *", async (c) => processSubscriptions(c.env, c.rest));
+  .cron("0 * * * *", async (c) => processSubscriptions(c.env, c.rest, c.interaction.scheduledTime));
 
 export default app;
