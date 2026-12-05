@@ -411,9 +411,7 @@ const app = new DiscordHono<Env>()
       await removeGuildFromLibraryIndex(c.env.kv, current.libraryId, c.interaction.guild_id);
     }
     const subscription: Subscription = { scope: scope.key, channelId, libraryId: library.id, createdAt: current?.createdAt ?? new Date().toISOString() };
-    if (current?.scope !== subscription.scope || current.libraryId !== subscription.libraryId || current.createdAt !== subscription.createdAt) {
-      await c.env.kv.put(subscriptionKey(scope.key), JSON.stringify(subscription));
-    }
+    await c.env.kv.put(subscriptionKey(scope.key), JSON.stringify(subscription));
     await addGuildToLibraryIndex(c.env.kv, library.id, c.interaction.guild_id);
     return c.res(`🔔 **${library.label}** の更新をこのチャンネルで受け取ります。`);
   })

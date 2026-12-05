@@ -23,6 +23,7 @@ const publicKeyHex = publicKey.export({ format: "der", type: "spki" }).subarray(
 
 function fixture(index?: { guildIds: string[]; metadata?: { guildIds: string[] } }) {
   const values = new Map<string, string>([[libraryKey, JSON.stringify(library)]]);
+  const cachedValues = new Map<string, string>();
   const metadata = new Map<string, unknown>();
   if (index) {
     values.set(indexKey, JSON.stringify(index.guildIds));
@@ -35,7 +36,7 @@ function fixture(index?: { guildIds: string[]; metadata?: { guildIds: string[] }
   const kv = {
     async get(key: string) {
       reads.push(key);
-      return JSON.parse(values.get(key) ?? "null");
+      return JSON.parse(cachedValues.get(key) ?? values.get(key) ?? "null");
     },
     async put(key: string, value: string, options?: KVNamespacePutOptions) {
       writes.push(key);
@@ -52,7 +53,7 @@ function fixture(index?: { guildIds: string[]; metadata?: { guildIds: string[] }
     },
   } as unknown as KVNamespace;
   const env = { kv, DISCORD_TOKEN: "test", DISCORD_PUBLIC_KEY: publicKeyHex };
-  return { reads, writes, lists, values, metadata, env };
+  return { reads, writes, lists, values, cachedValues, metadata, env };
 }
 
 async function subscribe(env: ReturnType<typeof fixture>["env"]) {
@@ -106,24 +107,28 @@ test("cron reads legacy indexes, checks subscriptions and saves changed arrivals
   expect(init?.body).toContain("Book 43");
 });
 
-test("subscribe writes metadata for small indexes and skips a repeated subscription write", async () => {
-  const { env, reads, writes, metadata, values } = fixture();
+test("subscribe writes index metadata and restores a deleted subscription despite a stale read", async () => {
+  const { env, reads, writes, metadata, values, cachedValues } = fixture();
   await subscribe(env);
   expect(writes).toEqual([subscriptionKey, indexKey]);
   expect(metadata.get(indexKey)).toEqual({ guildIds: [guildId] });
   expect(JSON.parse(values.get(indexKey) ?? "null")).toEqual([guildId]);
+  const originalSubscription = values.get(subscriptionKey)!;
+  cachedValues.set(subscriptionKey, originalSubscription);
+  values.delete(subscriptionKey);
   reads.length = 0;
   writes.length = 0;
   await subscribe(env);
   expect(reads).toEqual([subscriptionKey, libraryKey, indexKey]);
-  expect(writes).toEqual([]);
+  expect(writes).toEqual([subscriptionKey]);
+  expect(values.get(subscriptionKey)).toBe(originalSubscription);
 });
 
 test("subscribe still repairs the index without exceeding the KV metadata limit", async () => {
   const guildIds = Array.from({ length: 49 }, (_, i) => String(200 + i).padStart(18, "0"));
   const { env, writes, metadata, values } = fixture({ guildIds });
   await subscribe(env);
-  expect(writes).toEqual([indexKey]);
+  expect(writes).toEqual([subscriptionKey, indexKey]);
   expect(metadata.has(indexKey)).toBe(false);
   expect(JSON.parse(values.get(indexKey) ?? "null")).toEqual([...guildIds, guildId]);
 });
