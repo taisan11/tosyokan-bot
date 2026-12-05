@@ -140,19 +140,16 @@ async function writeLibraryIndex(kv: KVNamespace, libraryId: string, guildIds: s
   await kv.put(librarySubscribersKey(libraryId), JSON.stringify(guildIds), fits ? { metadata } : undefined);
 }
 
-async function addGuildToLibraryIndex(kv: KVNamespace, libraryId: string, guildId: string): Promise<string[]> {
+async function addGuildToLibraryIndex(kv: KVNamespace, libraryId: string, guildId: string): Promise<void> {
   const guildIds = await getGuildIdsForLibrary(kv, libraryId);
-  if (guildIds.includes(guildId)) return guildIds;
-  guildIds.push(guildId);
-  await writeLibraryIndex(kv, libraryId, guildIds);
-  return guildIds;
+  if (guildIds.includes(guildId)) return;
+  await writeLibraryIndex(kv, libraryId, [...guildIds, guildId]);
 }
 
-async function removeGuildFromLibraryIndex(kv: KVNamespace, libraryId: string, guildId: string): Promise<string[]> {
+async function removeGuildFromLibraryIndex(kv: KVNamespace, libraryId: string, guildId: string): Promise<void> {
   const guildIds = (await getGuildIdsForLibrary(kv, libraryId)).filter((id) => id !== guildId);
   if (guildIds.length === 0) await kv.delete(librarySubscribersKey(libraryId));
   else await writeLibraryIndex(kv, libraryId, guildIds);
-  return guildIds;
 }
 
 function readMasterIndex(kv: KVNamespace): Promise<MasterIndex | null> {
@@ -163,24 +160,6 @@ async function writeMasterIndex(kv: KVNamespace, index: Map<string, string[]>): 
   try {
     await kv.put(MASTER_INDEX_KEY, JSON.stringify(Object.fromEntries(index)));
   } catch { /* The per-library index remains authoritative. */ }
-}
-
-async function updateMasterIndex(kv: KVNamespace, changes: Map<string, string[]>): Promise<void> {
-  const cached = await readMasterIndex(kv);
-  if (cached === null) return;
-  const index = new Map(Object.entries(cached));
-  let changed = false;
-  for (const [libraryId, guildIds] of changes) {
-    if (!guildIds.length) {
-      changed = index.delete(libraryId) || changed;
-    } else {
-      const previous = index.get(libraryId);
-      if (previous?.length === guildIds.length && previous.every((id, i) => id === guildIds[i])) continue;
-      index.set(libraryId, guildIds);
-      changed = true;
-    }
-  }
-  if (changed) await writeMasterIndex(kv, index);
 }
 
 async function readLibrary(kv: KVNamespace, scope: string): Promise<LibraryRegistration | null> {
@@ -432,11 +411,10 @@ const app = new DiscordHono<Env>()
     await writeLibrary(c.env.kv, scope.key, null);
     if (c.interaction.guild_id) {
       await c.env.kv.delete(subscriptionKey(scope.key));
-      const changes = new Map<string, string[]>();
       for (const libraryId of new Set([library.id, current?.libraryId].filter((id): id is string => Boolean(id)))) {
-        changes.set(libraryId, await removeGuildFromLibraryIndex(c.env.kv, libraryId, c.interaction.guild_id));
+        await removeGuildFromLibraryIndex(c.env.kv, libraryId, c.interaction.guild_id);
       }
-      if (changes.size) await updateMasterIndex(c.env.kv, changes);
+      await c.env.kv.delete(MASTER_INDEX_KEY);
     }
     return c.res(`🗑️ **${library.label}** を${scope.label}から解除しました。`);
   })
@@ -451,14 +429,13 @@ const app = new DiscordHono<Env>()
     }
     const library = await readLibrary(c.env.kv, scope.key);
     if (!library) return c.flags("EPHEMERAL").res("先に `/register url:...` で図書館を登録してください。");
-    const changes = new Map<string, string[]>();
     if (current?.libraryId && current.libraryId !== library.id) {
-      changes.set(current.libraryId, await removeGuildFromLibraryIndex(c.env.kv, current.libraryId, c.interaction.guild_id));
+      await removeGuildFromLibraryIndex(c.env.kv, current.libraryId, c.interaction.guild_id);
     }
     const subscription: Subscription = { scope: scope.key, channelId, libraryId: library.id, createdAt: current?.createdAt ?? new Date().toISOString() };
     await c.env.kv.put(subscriptionKey(scope.key), JSON.stringify(subscription));
-    changes.set(library.id, await addGuildToLibraryIndex(c.env.kv, library.id, c.interaction.guild_id));
-    await updateMasterIndex(c.env.kv, changes);
+    await addGuildToLibraryIndex(c.env.kv, library.id, c.interaction.guild_id);
+    await c.env.kv.delete(MASTER_INDEX_KEY);
     return c.res(`🔔 **${library.label}** の更新をこのチャンネルで受け取ります。`);
   })
   .command("unsubscribe", async (c) => {
@@ -472,10 +449,8 @@ const app = new DiscordHono<Env>()
       return c.flags("EPHEMERAL").res(`現在の購読チャンネルは <#${current.channelId}> です。そこで \`/unsubscribe\` を実行してください。`);
     }
     await c.env.kv.delete(subscriptionKey(scope.key));
-    if (current.libraryId) {
-      const guildIds = await removeGuildFromLibraryIndex(c.env.kv, current.libraryId, c.interaction.guild_id);
-      await updateMasterIndex(c.env.kv, new Map([[current.libraryId, guildIds]]));
-    }
+    if (current.libraryId) await removeGuildFromLibraryIndex(c.env.kv, current.libraryId, c.interaction.guild_id);
+    await c.env.kv.delete(MASTER_INDEX_KEY);
     return c.res("🔕 このサーバーの図書館更新通知を解除しました。");
   })
   .command("search", async (c) => {

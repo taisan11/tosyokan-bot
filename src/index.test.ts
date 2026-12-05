@@ -33,6 +33,7 @@ function fixture(index?: { guildIds: string[]; metadata?: { guildIds: string[] }
   }
   const reads: string[] = [];
   const writes: string[] = [];
+  const deletes: string[] = [];
   const lists: string[] = [];
   const kv = {
     async get(key: string) {
@@ -46,6 +47,7 @@ function fixture(index?: { guildIds: string[]; metadata?: { guildIds: string[] }
       else metadata.delete(key);
     },
     async delete(key: string) {
+      deletes.push(key);
       values.delete(key);
       metadata.delete(key);
     },
@@ -58,11 +60,16 @@ function fixture(index?: { guildIds: string[]; metadata?: { guildIds: string[] }
     },
   } as unknown as KVNamespace;
   const env = { kv, DISCORD_TOKEN: "test", DISCORD_PUBLIC_KEY: publicKeyHex };
-  return { reads, writes, lists, values, cachedValues, metadata, env };
+  return { reads, writes, deletes, lists, values, cachedValues, metadata, env };
 }
 
-async function command(env: ReturnType<typeof fixture>["env"], name: "subscribe" | "unsubscribe", content: string) {
-  const body = JSON.stringify({ type: 2, data: { name }, guild_id: guildId, channel_id: subscription.channelId });
+async function command(
+  env: ReturnType<typeof fixture>["env"],
+  name: "subscribe" | "unsubscribe",
+  content: string,
+  target = { guildId, channelId: subscription.channelId },
+) {
+  const body = JSON.stringify({ type: 2, data: { name }, guild_id: target.guildId, channel_id: target.channelId });
   const timestamp = "1";
   const signature = sign(null, Buffer.from(timestamp + body), privateKey).toString("hex");
   const response = await app.fetch(new Request("https://worker.example", {
@@ -154,22 +161,49 @@ test("subscribe writes index metadata and restores a deleted subscription despit
   reads.length = 0;
   writes.length = 0;
   await subscribe(env);
-  expect(reads).toEqual([subscriptionKey, libraryKey, indexKey, masterIndexKey]);
+  expect(reads).toEqual([subscriptionKey, libraryKey, indexKey]);
   expect(writes).toEqual([subscriptionKey]);
   expect(values.get(subscriptionKey)).toBe(originalSubscription);
 });
 
-test("subscribe and unsubscribe update an existing master index without dropping unrelated libraries", async () => {
-  const { env, values, writes } = fixture();
-  const otherLibrary = { lib_other: ["other-guild"] };
-  values.set(masterIndexKey, JSON.stringify(otherLibrary));
-  await subscribe(env);
-  expect(writes).toEqual([subscriptionKey, indexKey, masterIndexKey]);
-  expect(JSON.parse(values.get(masterIndexKey) ?? "null")).toEqual({ ...otherLibrary, [library.id]: [guildId] });
+test("concurrent subscriptions invalidate the cache and the next cron notifies both guilds", async () => {
+  const { env, values, writes, deletes, lists } = fixture();
+  const otherGuild = "234567890123456789";
+  const otherChannel = "other-channel";
+  const otherLibrary = { ...library, id: "lib_other", url: "https://other.example/opac/top", label: "Other" };
+  const otherIndexKey = `subscription-index:library:${otherLibrary.id}`;
+  values.set(`library:guild:${otherGuild}`, JSON.stringify(otherLibrary));
+  values.set(masterIndexKey, "{}");
+  await Promise.all([
+    subscribe(env),
+    command(env, "subscribe", "🔔 **Other** の更新をこのチャンネルで受け取ります。", { guildId: otherGuild, channelId: otherChannel }),
+  ]);
+  expect(writes).toHaveLength(4);
+  expect(writes).not.toContain(masterIndexKey);
+  expect(deletes).toEqual([masterIndexKey, masterIndexKey]);
+  expect(values.has(masterIndexKey)).toBe(false);
+  expect(JSON.parse(values.get(indexKey) ?? "null")).toEqual([guildId]);
+  expect(JSON.parse(values.get(otherIndexKey) ?? "null")).toEqual([otherGuild]);
+
+  fetchMock.mockImplementation(async (url) => new Response(
+    String(url).startsWith("https://discord.com/") ? null : arrivalHtml("43"),
+  ));
+  await cron(env);
+  expect(lists).toEqual(["subscription-index:library:"]);
+  expect(JSON.parse(values.get(masterIndexKey) ?? "null")).toEqual({ [library.id]: [guildId], [otherLibrary.id]: [otherGuild] });
+  const notifications = fetchMock.mock.calls.filter(([url]) => String(url).startsWith("https://discord.com/"));
+  expect(notifications.map(([url]) => new URL(String(url)).pathname.split("/").at(-2)).sort()).toEqual([subscription.channelId, otherChannel]);
+  for (const [, init] of notifications) expect(init?.body).toContain("Book 43");
+});
+
+test("unsubscribe deletes the per-library index and invalidates the master cache", async () => {
+  const { env, values, writes, deletes } = fixture({ guildIds: [guildId] });
+  values.set(masterIndexKey, JSON.stringify({ [library.id]: [guildId] }));
   await command(env, "unsubscribe", "🔕 このサーバーの図書館更新通知を解除しました。");
-  expect(writes).toEqual([subscriptionKey, indexKey, masterIndexKey, masterIndexKey]);
+  expect(writes).toEqual([]);
+  expect(deletes).toEqual([subscriptionKey, indexKey, masterIndexKey]);
   expect(values.has(indexKey)).toBe(false);
-  expect(JSON.parse(values.get(masterIndexKey) ?? "null")).toEqual(otherLibrary);
+  expect(values.has(masterIndexKey)).toBe(false);
 });
 
 test("subscribe still repairs the index without exceeding the KV metadata limit", async () => {
